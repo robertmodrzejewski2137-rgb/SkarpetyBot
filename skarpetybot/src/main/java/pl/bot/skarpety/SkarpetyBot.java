@@ -17,10 +17,16 @@ import net.minecraft.screen.GenericContainerScreenHandler;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import org.lwjgl.glfw.GLFW;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
@@ -32,46 +38,73 @@ public class SkarpetyBot implements ClientModInitializer {
     static final int EAT_UNTIL = 20;              // przestaje gdy glod >= 20
     static final double SEARCH_RADIUS = 24;       // jak daleko szuka mobow
     static final double ATTACK_RANGE = 3.2;       // zasieg bicia
-    static final String ENDER_COMMAND = "ec";     // komenda otwierajaca enderchest (bez /); "" = szuka bloku
+    static final String ENDER_COMMAND = "";       // "" = uzywa skrzyni z bloku; wpisz np. "ec" zeby uzyc komendy zamiast tego
     static final String SOCK_NAME_PART = "skarpet"; // fragment nazwy itemu (wielkosc liter bez znaczenia)
-    static final int RESPAWN_WAIT_TICKS = 60;     // czekanie po respawnie zanim wpisze komende
+    static final int RESPAWN_WAIT_TICKS = 60;     // czekanie po respawnie
+    static final double CHEST_REACH = 3.5;        // z jakiej odleglosci klika skrzynie
+    static final int WALK_TIMEOUT = 900;          // max ticki na dojscie do skrzyni (45 s)
+    static final String SPAWN_COMMAND = "spawn";  // komenda gdy bot utknie (bez /)
+    static final int STUCK_TICKS = 300;           // tyle ticków bez ruchu (15 s) = utknal
+    static final double STUCK_MOVE = 1.5;         // ruch mniejszy niz tyle blokow = brak postepu
+    static final int SPAWN_COOLDOWN = 400;        // przerwa po /spawn (20 s), zeby nie spamowal
     // =======================================================
 
-    enum State { FARM, WAIT_AFTER_RESPAWN, WAIT_CONTAINER, DEPOSIT }
+    enum State { FARM, WAIT_AFTER_RESPAWN, WALK_TO_CHEST, WAIT_CONTAINER, DEPOSIT }
 
-    private KeyBinding toggleKey;
+    private static final Path CHEST_FILE = Path.of("config", "skarpetybot_chest.txt");
+
+    private KeyBinding toggleKey, chestKey;
     private boolean enabled = false;
     private State state = State.FARM;
-    private boolean pendingDeposit = false;
     private int timer = 0;
     private int depositSlot = 0;
     private boolean eating = false;
+    private BlockPos chestPos = null;
     private final Random rnd = new Random();
     private float wanderYaw = 0;
     private int wanderTimer = 0;
+    private int stuckTicks = 0;
+    private Vec3d lastPos = null;
+    private int spawnCooldown = 0;
 
     @Override
     public void onInitializeClient() {
         toggleKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.skarpetybot.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_R, "category.skarpetybot"));
+        chestKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.skarpetybot.chest", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_H, "category.skarpetybot"));
+        loadChest();
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
     }
 
+    private void msg(ClientPlayerEntity p, String s) {
+        p.sendMessage(Text.literal("SkarpetyBot: " + s), true);
+    }
+
     private void tick(MinecraftClient mc) {
+        ClientPlayerEntity p = mc.player;
+        if (p == null || mc.world == null || mc.interactionManager == null) return;
+
+        // ---- ustawianie skrzyni: patrz na skrzynie i nacisnij H ----
+        while (chestKey.wasPressed()) {
+            if (mc.crosshairTarget instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK) {
+                chestPos = bhr.getBlockPos();
+                saveChest();
+                msg(p, "skrzynia ustawiona: " + chestPos.getX() + " " + chestPos.getY() + " " + chestPos.getZ());
+            } else msg(p, "patrz na skrzynie i nacisnij H");
+        }
+
         while (toggleKey.wasPressed()) {
             enabled = !enabled;
             if (!enabled) releaseKeys(mc);
             state = State.FARM;
-            pendingDeposit = false;
-            if (mc.player != null) mc.player.sendMessage(Text.literal("SkarpetyBot: " + (enabled ? "ON" : "OFF")), true);
+            msg(p, enabled ? "ON" : "OFF");
         }
-        if (!enabled || mc.player == null || mc.world == null || mc.interactionManager == null) return;
-        ClientPlayerEntity p = mc.player;
+        if (!enabled) return;
 
         // ---- smierc ----
         if (p.isDead() || mc.currentScreen instanceof DeathScreen) {
             releaseKeys(mc);
-            pendingDeposit = true;
             state = State.WAIT_AFTER_RESPAWN;
             timer = RESPAWN_WAIT_TICKS;
             p.requestRespawn();
@@ -81,10 +114,40 @@ public class SkarpetyBot implements ClientModInitializer {
         switch (state) {
             case WAIT_AFTER_RESPAWN -> {
                 if (--timer > 0) return;
-                if (!ENDER_COMMAND.isEmpty()) p.networkHandler.sendChatCommand(ENDER_COMMAND);
-                else openNearbyEnderChest(mc, p);
-                state = State.WAIT_CONTAINER;
-                timer = 80;
+                if (!ENDER_COMMAND.isEmpty()) {
+                    p.networkHandler.sendChatCommand(ENDER_COMMAND);
+                    state = State.WAIT_CONTAINER;
+                    timer = 80;
+                } else if (chestPos != null) {
+                    state = State.WALK_TO_CHEST;
+                    timer = WALK_TIMEOUT;
+                } else {
+                    msg(p, "nie ustawiono skrzyni (H) - pomijam odkladanie");
+                    state = State.FARM;
+                }
+            }
+            case WALK_TO_CHEST -> {
+                Vec3d c = Vec3d.ofCenter(chestPos);
+                if (p.getEyePos().distanceTo(c) <= CHEST_REACH) {
+                    releaseKeys(mc);
+                    lookAt(p, c);
+                    BlockHitResult hit = new BlockHitResult(c, Direction.UP, chestPos, false);
+                    mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, hit);
+                    p.swingHand(Hand.MAIN_HAND);
+                    state = State.WAIT_CONTAINER;
+                    timer = 60;
+                    return;
+                }
+                if (--timer <= 0) {
+                    releaseKeys(mc);
+                    msg(p, "nie doszedl do skrzyni");
+                    state = State.FARM;
+                    return;
+                }
+                lookAt(p, new Vec3d(c.x, p.getEyeY(), c.z));
+                mc.options.forwardKey.setPressed(true);
+                mc.options.sprintKey.setPressed(true);
+                mc.options.jumpKey.setPressed(p.horizontalCollision);
             }
             case WAIT_CONTAINER -> {
                 if (mc.currentScreen instanceof GenericContainerScreen) {
@@ -92,7 +155,7 @@ public class SkarpetyBot implements ClientModInitializer {
                     depositSlot = 0;
                     timer = 5;
                 } else if (--timer <= 0) {
-                    // nie udalo sie otworzyc - wracamy do farmienia, sprobuje po nastepnej smierci
+                    msg(p, "skrzynia sie nie otworzyla");
                     state = State.FARM;
                 }
             }
@@ -101,20 +164,19 @@ public class SkarpetyBot implements ClientModInitializer {
                 if (--timer > 0) return;
                 GenericContainerScreenHandler h = gcs.getScreenHandler();
                 int chestSlots = h.getRows() * 9;
+                if (depositSlot < chestSlots) depositSlot = chestSlots;
                 while (depositSlot < h.slots.size()) {
                     int i = depositSlot++;
-                    if (i < chestSlots) { depositSlot = chestSlots; i = depositSlot++; }
                     ItemStack st = h.getSlot(i).getStack();
                     if (isSock(st)) {
                         mc.interactionManager.clickSlot(h.syncId, i, 0, SlotActionType.QUICK_MOVE, p);
-                        timer = 2; // male opoznienie miedzy klikami
+                        timer = 2;
                         return;
                     }
                 }
                 p.closeHandledScreen();
-                pendingDeposit = false;
                 state = State.FARM;
-                p.sendMessage(Text.literal("SkarpetyBot: skarpety odlozone"), true);
+                msg(p, "skarpety odlozone");
             }
             case FARM -> farm(mc, p);
         }
@@ -122,13 +184,13 @@ public class SkarpetyBot implements ClientModInitializer {
 
     private void farm(MinecraftClient mc, ClientPlayerEntity p) {
         if (mc.currentScreen != null) return;
+        if (spawnCooldown > 0) spawnCooldown--;
 
         List<HostileEntity> mobs = mc.world.getEntitiesByClass(HostileEntity.class,
                 p.getBoundingBox().expand(SEARCH_RADIUS), e -> e.isAlive());
         HostileEntity target = mobs.stream().min(Comparator.comparingDouble(p::squaredDistanceTo)).orElse(null);
         double dist = target == null ? 999 : Math.sqrt(p.squaredDistanceTo(target));
 
-        // ---- jedzenie (tylko gdy nic nie bije w poblizu) ----
         int food = p.getHungerManager().getFoodLevel();
         if (eating) {
             if (food >= EAT_UNTIL || dist < 4 || findFoodSlot(p) < 0) {
@@ -137,6 +199,7 @@ public class SkarpetyBot implements ClientModInitializer {
             } else {
                 mc.options.forwardKey.setPressed(false);
                 mc.options.useKey.setPressed(true);
+                trackStuck(mc, p, false);
                 return;
             }
         } else if (food <= EAT_BELOW && dist > 5) {
@@ -148,7 +211,6 @@ public class SkarpetyBot implements ClientModInitializer {
             }
         }
 
-        // ---- walka ----
         if (target != null) {
             int weapon = findWeaponSlot(p);
             if (weapon >= 0) p.getInventory().selectedSlot = weapon;
@@ -159,14 +221,15 @@ public class SkarpetyBot implements ClientModInitializer {
                     mc.interactionManager.attackEntity(p, target);
                     p.swingHand(Hand.MAIN_HAND);
                 }
+                trackStuck(mc, p, false);
             } else {
                 mc.options.forwardKey.setPressed(true);
                 mc.options.jumpKey.setPressed(p.horizontalCollision);
+                trackStuck(mc, p, true);
             }
             return;
         }
 
-        // ---- wedrowka ----
         if (--wanderTimer <= 0) {
             wanderYaw = rnd.nextFloat() * 360f - 180f;
             wanderTimer = 40 + rnd.nextInt(80);
@@ -175,19 +238,25 @@ public class SkarpetyBot implements ClientModInitializer {
         p.setPitch(0);
         mc.options.forwardKey.setPressed(true);
         mc.options.jumpKey.setPressed(p.horizontalCollision);
+        trackStuck(mc, p, true);
     }
 
-    private void openNearbyEnderChest(MinecraftClient mc, ClientPlayerEntity p) {
-        var base = p.getBlockPos();
-        for (int dx = -4; dx <= 4; dx++) for (int dy = -3; dy <= 3; dy++) for (int dz = -4; dz <= 4; dz++) {
-            var pos = base.add(dx, dy, dz);
-            if (mc.world.getBlockState(pos).isOf(net.minecraft.block.Blocks.ENDER_CHEST)) {
-                var hit = new net.minecraft.util.hit.BlockHitResult(Vec3d.ofCenter(pos),
-                        net.minecraft.util.math.Direction.UP, pos, false);
-                lookAt(p, Vec3d.ofCenter(pos));
-                mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, hit);
-                return;
-            }
+    // Gdy bot chce sie ruszac, ale od 15 s prawie nie zmienia pozycji (np. wpadl do dziury) -> /spawn
+    private void trackStuck(MinecraftClient mc, ClientPlayerEntity p, boolean wantsToMove) {
+        if (!wantsToMove || spawnCooldown > 0) { stuckTicks = 0; lastPos = null; return; }
+        Vec3d pos = p.getPos();
+        if (lastPos == null || pos.distanceTo(lastPos) > STUCK_MOVE) {
+            lastPos = pos;
+            stuckTicks = 0;
+            return;
+        }
+        if (++stuckTicks >= STUCK_TICKS) {
+            releaseKeys(mc);
+            p.networkHandler.sendChatCommand(SPAWN_COMMAND);
+            msg(p, "utknal - /" + SPAWN_COMMAND);
+            spawnCooldown = SPAWN_COOLDOWN;
+            stuckTicks = 0;
+            lastPos = null;
         }
     }
 
@@ -207,14 +276,9 @@ public class SkarpetyBot implements ClientModInitializer {
     }
 
     private int findWeaponSlot(ClientPlayerEntity p) {
-        for (int i = 0; i < 9; i++) {
-            String id = Registries.ITEM.getId(p.getInventory().getStack(i).getItem()).getPath();
-            if (id.endsWith("_sword")) return i;
-        }
-        for (int i = 0; i < 9; i++) {
-            String id = Registries.ITEM.getId(p.getInventory().getStack(i).getItem()).getPath();
-            if (id.endsWith("_axe")) return i;
-        }
+        for (String suf : new String[]{"_sword", "_axe"})
+            for (int i = 0; i < 9; i++)
+                if (Registries.ITEM.getId(p.getInventory().getStack(i).getItem()).getPath().endsWith(suf)) return i;
         return -1;
     }
 
@@ -230,5 +294,21 @@ public class SkarpetyBot implements ClientModInitializer {
         mc.options.forwardKey.setPressed(false);
         mc.options.jumpKey.setPressed(false);
         mc.options.useKey.setPressed(false);
+        mc.options.sprintKey.setPressed(false);
+    }
+
+    private void saveChest() {
+        try {
+            Files.createDirectories(CHEST_FILE.getParent());
+            Files.writeString(CHEST_FILE, chestPos.getX() + " " + chestPos.getY() + " " + chestPos.getZ());
+        } catch (Exception ignored) {}
+    }
+
+    private void loadChest() {
+        try {
+            if (!Files.exists(CHEST_FILE)) return;
+            String[] a = Files.readString(CHEST_FILE).trim().split(" ");
+            chestPos = new BlockPos(Integer.parseInt(a[0]), Integer.parseInt(a[1]), Integer.parseInt(a[2]));
+        } catch (Exception ignored) {}
     }
 }

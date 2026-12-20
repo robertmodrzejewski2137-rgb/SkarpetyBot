@@ -60,12 +60,14 @@ public class SkarpetyBot implements ClientModInitializer {
     static final int SPAWN_COOLDOWN = 400;        // przerwa po /spawn (20 s), zeby nie spamowal
 
     // --- odkladanie do skrzyni ---
-    static final boolean DEPOSIT_ALL = true;       // true = odklada WSZYSTKO oprocz jedzenia i miecza/siekiery; false = tylko skarpety
+    static final boolean DEPOSIT_ALL = false;      // true = odklada WSZYSTKO oprocz jedzenia i miecza/siekiery; false = tylko skarpety
     static final boolean DEPOSIT_WHEN_FULL = true; // odloz skarpety tez gdy ekwipunek sie zapelnia (nie tylko po smierci)
     static final int FULL_FREE_SLOTS = 4;          // "prawie pelny" = zostalo <= tyle wolnych slotow
     static final int DEPOSIT_EVERY_TICKS = 6000;   // co ile tickow odklada nawet gdy ekwipunek nie jest pelny (5 min)
     static final int DEPOSIT_COOLDOWN = 1200;      // min. przerwa miedzy odkladaniami (60 s)
     static final int OPEN_TRIES = 3;               // ile razy probuje otworzyc skrzynie
+    static final boolean KEEP_SOCKS = false;       // true = NIE odklada skarpet (item z nazwa zawierajaca SOCK_NAME_PART), zostaja w ekwipunku
+    static final double LOCK_RADIUS = SEARCH_RADIUS + 8; // zablokowany cel jest porzucany dopiero gdy ucieknie dalej niz to
 
     // --- omijanie scian (pathfinding) ---
     static final int NAV_MAX_NODES = 3000;         // limit przeszukiwania A* na jedno wyszukanie
@@ -321,7 +323,16 @@ public class SkarpetyBot implements ClientModInitializer {
 
         List<HostileEntity> mobs = mc.world.getEntitiesByClass(HostileEntity.class,
                 p.getBoundingBox().expand(SEARCH_RADIUS), e -> e.isAlive() && !ignored.containsKey(e.getUuid()));
-        HostileEntity target = mobs.stream().min(Comparator.comparingDouble(p::squaredDistanceTo)).orElse(null);
+        // trzymamy sie jednego moba dopoki zyje - nowy cel dopiero gdy poprzedni zginie / zostanie zignorowany / ucieknie
+        HostileEntity target = null;
+        if (chaseTarget != null && chaseTarget.isAlive() && !chaseTarget.isRemoved()
+                && !ignored.containsKey(chaseTarget.getUuid())
+                && p.squaredDistanceTo(chaseTarget) <= LOCK_RADIUS * LOCK_RADIUS) {
+            target = chaseTarget;
+        }
+        if (target == null) {
+            target = mobs.stream().min(Comparator.comparingDouble(p::squaredDistanceTo)).orElse(null);
+        }
         double dist = target == null ? 999 : Math.sqrt(p.squaredDistanceTo(target));
 
         if (target != chaseTarget) {
@@ -769,11 +780,19 @@ public class SkarpetyBot implements ClientModInitializer {
     // "Skarpeta" = to, co bot odklada. Przy DEPOSIT_ALL odklada wszystko oprocz jedzenia i broni (miecz/siekiera).
     private boolean isSock(ItemStack st) {
         if (st.isEmpty()) return false;
+        if (KEEP_SOCKS && isSockItem(st)) return false;   // skarpety zostaja przy graczu
         if (DEPOSIT_ALL) {
             if (st.get(DataComponentTypes.FOOD) != null) return false;
             String path = Registries.ITEM.getId(st.getItem()).getPath();
             return !(path.endsWith("_sword") || path.endsWith("_axe"));
         }
+        String name = st.getName().getString().toLowerCase();
+        String id = Registries.ITEM.getId(st.getItem()).getPath();
+        return name.contains(SOCK_NAME_PART) || id.contains(SOCK_NAME_PART);
+    }
+
+    // prawdziwa skarpeta: nazwa (np. "Skarpeta") lub id itemu zawiera SOCK_NAME_PART
+    private boolean isSockItem(ItemStack st) {
         String name = st.getName().getString().toLowerCase();
         String id = Registries.ITEM.getId(st.getItem()).getPath();
         return name.contains(SOCK_NAME_PART) || id.contains(SOCK_NAME_PART);

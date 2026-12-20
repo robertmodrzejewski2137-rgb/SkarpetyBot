@@ -67,7 +67,7 @@ public class SkarpetyBot implements ClientModInitializer {
     static final int DEPOSIT_EVERY_TICKS = 6000;   // co ile tickow odklada nawet gdy ekwipunek nie jest pelny (5 min)
     static final int DEPOSIT_COOLDOWN = 1200;      // min. przerwa miedzy odkladaniami (60 s)
     static final int OPEN_TRIES = 3;               // ile razy probuje otworzyc skrzynie
-    static final boolean KEEP_SOCKS = false;       // true = NIE odklada skarpet (item z nazwa zawierajaca SOCK_NAME_PART), zostaja w ekwipunku
+    static final int SOCK_DEPOSIT_MIN = 1;         // skarpety (item z nazwa zawierajaca SOCK_NAME_PART) sa odkladane zawsze, gdy ma ich chociaz tyle sztuk (1 = kazda ilosc)
     static final double LOCK_RADIUS = SEARCH_RADIUS + 8; // zablokowany cel jest porzucany dopiero gdy ucieknie dalej niz to
 
     // --- omijanie scian (pathfinding) ---
@@ -408,7 +408,9 @@ public class SkarpetyBot implements ClientModInitializer {
         sinceDeposit++;
         boolean needDeposit = DEPOSIT_WHEN_FULL && depositCooldown <= 0 && !eating
                 && (chestPos != null || !ENDER_COMMAND.isEmpty())
-                && (inventoryAlmostFull(p) || (sinceDeposit >= DEPOSIT_EVERY_TICKS && hasSock(p)));
+                && (inventoryAlmostFull(p)
+                    || countSockItems(p) >= SOCK_DEPOSIT_MIN
+                    || (sinceDeposit >= DEPOSIT_EVERY_TICKS && hasSock(p)));
         if (needDeposit) {
             // idzie gdy nie ma moba w poblizu, a jesli mobow jest caly czas duzo - po 5 s i tak idzie
             if (dist > 5 || ++depositWait > 100) {
@@ -844,7 +846,7 @@ public class SkarpetyBot implements ClientModInitializer {
     // "Skarpeta" = to, co bot odklada. Przy DEPOSIT_ALL odklada wszystko oprocz jedzenia i broni (miecz/siekiera).
     private boolean isSock(ItemStack st) {
         if (st.isEmpty()) return false;
-        if (KEEP_SOCKS && isSockItem(st)) return false;   // skarpety zostaja przy graczu
+        if (isSockItem(st)) return true;                  // skarpety odkladane ZAWSZE, bez wzgledu na reszte regul
         if (DEPOSIT_ALL) {
             if (st.get(DataComponentTypes.FOOD) != null) return false;
             String path = Registries.ITEM.getId(st.getItem()).getPath();
@@ -857,9 +859,21 @@ public class SkarpetyBot implements ClientModInitializer {
 
     // prawdziwa skarpeta: nazwa (np. "Skarpeta") lub id itemu zawiera SOCK_NAME_PART
     private boolean isSockItem(ItemStack st) {
-        String name = st.getName().getString().toLowerCase();
+        if (st.isEmpty()) return false;
+        String part = SOCK_NAME_PART.toLowerCase(java.util.Locale.ROOT);
+        String name = st.getName().getString().toLowerCase(java.util.Locale.ROOT);
         String id = Registries.ITEM.getId(st.getItem()).getPath();
-        return name.contains(SOCK_NAME_PART) || id.contains(SOCK_NAME_PART);
+        return name.contains(part) || id.contains(part);
+    }
+
+    // ile sztuk skarpet ma gracz w ekwipunku (wszystkie sloty, razem z hotbarem)
+    private int countSockItems(ClientPlayerEntity p) {
+        int n = 0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = p.getInventory().getStack(i);
+            if (isSockItem(st)) n += st.getCount();
+        }
+        return n;
     }
 
     private int findFoodSlot(ClientPlayerEntity p) {

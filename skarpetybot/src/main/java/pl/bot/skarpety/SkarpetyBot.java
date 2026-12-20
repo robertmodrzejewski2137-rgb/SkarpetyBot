@@ -62,7 +62,8 @@ public class SkarpetyBot implements ClientModInitializer {
     // --- odkladanie do skrzyni ---
     static final boolean DEPOSIT_ALL = true;       // true = odklada WSZYSTKO oprocz jedzenia i miecza/siekiery; false = tylko skarpety
     static final boolean DEPOSIT_WHEN_FULL = true; // odloz skarpety tez gdy ekwipunek sie zapelnia (nie tylko po smierci)
-    static final int FULL_FREE_SLOTS = 1;          // "prawie pelny" = zostalo <= tyle wolnych slotow
+    static final int FULL_FREE_SLOTS = 4;          // "prawie pelny" = zostalo <= tyle wolnych slotow
+    static final int DEPOSIT_EVERY_TICKS = 6000;   // co ile tickow odklada nawet gdy ekwipunek nie jest pelny (5 min)
     static final int DEPOSIT_COOLDOWN = 1200;      // min. przerwa miedzy odkladaniami (60 s)
     static final int OPEN_TRIES = 3;               // ile razy probuje otworzyc skrzynie
 
@@ -79,7 +80,9 @@ public class SkarpetyBot implements ClientModInitializer {
 
     private static final Path CHEST_FILE = Path.of("config", "skarpetybot_chest.txt");
 
-    private KeyBinding toggleKey, chestKey;
+    private KeyBinding toggleKey, chestKey, depositKey;
+    private int sinceDeposit = 0;
+    private int depositWait = 0;
     private boolean enabled = false;
     private State state = State.FARM;
     private int timer = 0;
@@ -117,6 +120,8 @@ public class SkarpetyBot implements ClientModInitializer {
                 "key.skarpetybot.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_R, "category.skarpetybot"));
         chestKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.skarpetybot.chest", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_H, "category.skarpetybot"));
+        depositKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.skarpetybot.deposit", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_G, "category.skarpetybot"));
         loadChest();
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
     }
@@ -137,6 +142,16 @@ public class SkarpetyBot implements ClientModInitializer {
                 String kind = mc.world.getBlockState(chestPos).isOf(Blocks.ENDER_CHEST) ? "enderchest" : "UWAGA: to nie enderchest";
                 msg(p, "skrzynia ustawiona (" + kind + "): " + chestPos.getX() + " " + chestPos.getY() + " " + chestPos.getZ());
             } else msg(p, "patrz na skrzynie i nacisnij H");
+        }
+
+        // ---- reczne odlozenie: klawisz G (dziala gdy bot jest wlaczony) ----
+        while (depositKey.wasPressed()) {
+            if (!enabled) { msg(p, "najpierw wlacz bota (R)"); continue; }
+            releaseKeys(mc);
+            state = State.FARM;
+            depositCooldown = DEPOSIT_COOLDOWN;
+            msg(p, "reczne odkladanie");
+            startDeposit(p);
         }
 
         while (toggleKey.wasPressed()) {
@@ -257,8 +272,10 @@ public class SkarpetyBot implements ClientModInitializer {
 
     private void startDeposit(ClientPlayerEntity p) {
         openTries = 0;
+        sinceDeposit = 0;
         resetNav();
         if (!hasSock(p)) {                       // nie ma co odkladac
+            msg(p, "nie ma nic do odlozenia");
             state = State.FARM;
             return;
         }
@@ -312,13 +329,23 @@ public class SkarpetyBot implements ClientModInitializer {
             chaseTicks = 0;
         }
 
-        // pelny ekwipunek -> zanies skarpety do skrzyni
-        if (DEPOSIT_WHEN_FULL && depositCooldown <= 0 && !eating && dist > 8
-                && (chestPos != null || !ENDER_COMMAND.isEmpty()) && inventoryAlmostFull(p)) {
-            releaseKeys(mc);
-            depositCooldown = DEPOSIT_COOLDOWN;
-            startDeposit(p);
-            return;
+        // pelny ekwipunek albo minal czas -> zanies rzeczy do skrzyni
+        sinceDeposit++;
+        boolean needDeposit = DEPOSIT_WHEN_FULL && depositCooldown <= 0 && !eating
+                && (chestPos != null || !ENDER_COMMAND.isEmpty())
+                && (inventoryAlmostFull(p) || (sinceDeposit >= DEPOSIT_EVERY_TICKS && hasSock(p)));
+        if (needDeposit) {
+            // idzie gdy nie ma moba w poblizu, a jesli mobow jest caly czas duzo - po 5 s i tak idzie
+            if (dist > 5 || ++depositWait > 100) {
+                depositWait = 0;
+                releaseKeys(mc);
+                depositCooldown = DEPOSIT_COOLDOWN;
+                msg(p, "ide odlozyc rzeczy do skrzyni");
+                startDeposit(p);
+                return;
+            }
+        } else {
+            depositWait = 0;
         }
 
         int food = p.getHungerManager().getFoodLevel();

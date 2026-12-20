@@ -60,7 +60,7 @@ public class SkarpetyBot implements ClientModInitializer {
     static final int SPAWN_COOLDOWN = 400;        // przerwa po /spawn (20 s), zeby nie spamowal
 
     // --- odkladanie do skrzyni ---
-    static final boolean DEPOSIT_ALL = false;      // true = odklada WSZYSTKO oprocz jedzenia i miecza/siekiery; false = tylko skarpety
+    static final boolean DEPOSIT_ALL = true;       // true = odklada WSZYSTKO oprocz jedzenia i miecza/siekiery; false = tylko skarpety
     static final boolean DEPOSIT_WHEN_FULL = true; // odloz skarpety tez gdy ekwipunek sie zapelnia (nie tylko po smierci)
     static final int FULL_FREE_SLOTS = 4;          // "prawie pelny" = zostalo <= tyle wolnych slotow
     static final int DEPOSIT_EVERY_TICKS = 6000;   // co ile tickow odklada nawet gdy ekwipunek nie jest pelny (5 min)

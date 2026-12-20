@@ -28,6 +28,7 @@ import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.util.shape.VoxelShape;
+import net.minecraft.world.RaycastContext;
 import org.lwjgl.glfw.GLFW;
 
 import java.nio.file.Files;
@@ -91,6 +92,9 @@ public class SkarpetyBot implements ClientModInitializer {
     private int depositSlot = 0;
     private int depositPass = 0;
     private int openTries = 0;
+    private int pendingSlot = -1;   // slot, ktory przed chwila kliknieto i czekamy na potwierdzenie serwera
+    private int pendingWait = 0;
+    private int depositFails = 0;
     private int depositCooldown = 0;
     private boolean eating = false;
     private BlockPos chestPos = null;
@@ -180,20 +184,27 @@ public class SkarpetyBot implements ClientModInitializer {
                 startDeposit(p);
             }
             case WALK_TO_CHEST -> {
+                if (!resolveChest(mc)) {
+                    releaseKeys(mc);
+                    msg(p, "w zapisanym miejscu nie ma enderchesta - ustaw go ponownie (H)");
+                    state = State.FARM;
+                    depositCooldown = DEPOSIT_COOLDOWN * 5;
+                    return;
+                }
                 Vec3d c = Vec3d.ofCenter(chestPos);
                 if (p.getEyePos().distanceTo(c) <= CHEST_REACH) {
-                    releaseKeys(mc);
-                    // klikamy w sciane skrzyni zwrocona do gracza (nie zawsze "gora", ktora moze byc zablokowana)
-                    Vec3d e = p.getEyePos();
-                    Direction face = Direction.getFacing(e.x - c.x, e.y - c.y, e.z - c.z);
-                    Vec3d hp = c.add(face.getOffsetX() * 0.5, face.getOffsetY() * 0.5, face.getOffsetZ() * 0.5);
-                    lookAt(p, hp);
-                    BlockHitResult hit = new BlockHitResult(hp, face, chestPos, false);
-                    mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, hit);
-                    p.swingHand(Hand.MAIN_HAND);
-                    state = State.WAIT_CONTAINER;
-                    timer = 40;
-                    return;
+                    // klikamy TYLKO gdy prawdziwy raycast z oczu trafia w enderchest (nic po drodze nie zaslania)
+                    BlockHitResult hit = findChestHit(mc, p);
+                    if (hit != null) {
+                        releaseKeys(mc);
+                        lookAt(p, hit.getPos());
+                        mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, hit);
+                        p.swingHand(Hand.MAIN_HAND);
+                        state = State.WAIT_CONTAINER;
+                        timer = 40;
+                        return;
+                    }
+                    // brak czystej linii - idziemy dalej, niczego innego nie klikamy
                 }
                 if (--timer <= 0) {
                     releaseKeys(mc);
@@ -211,6 +222,9 @@ public class SkarpetyBot implements ClientModInitializer {
                     state = State.DEPOSIT;
                     depositSlot = 0;
                     depositPass = 0;
+                    pendingSlot = -1;
+                    pendingWait = 0;
+                    depositFails = 0;
                     timer = 5;
                 } else if (--timer <= 0) {
                     if (++openTries < OPEN_TRIES) {
@@ -240,17 +254,31 @@ public class SkarpetyBot implements ClientModInitializer {
                 GenericContainerScreenHandler h = gcs.getScreenHandler();
                 int chestSlots = h.getRows() * 9;
                 if (depositSlot < chestSlots) depositSlot = chestSlots;
+                // poczekaj az serwer potwierdzi poprzednie przeniesienie (slot ma sie oproznic)
+                if (pendingSlot >= 0) {
+                    if (isSock(h.getSlot(pendingSlot).getStack())) {
+                        if (++pendingWait < 12) { timer = 1; return; }
+                        // serwer nie przyjal - 3 takie porazki z rzedu = skrzynia pelna, konczymy
+                        if (++depositFails >= 3) { depositSlot = h.slots.size(); depositPass = 99; }
+                    } else {
+                        depositFails = 0;
+                    }
+                    pendingSlot = -1;
+                    pendingWait = 0;
+                }
                 while (depositSlot < h.slots.size()) {
                     int i = depositSlot++;
                     if (isSock(h.getSlot(i).getStack())) {
                         mc.interactionManager.clickSlot(h.syncId, i, 0, SlotActionType.QUICK_MOVE, p);
+                        pendingSlot = i;
+                        pendingWait = 0;
                         timer = 2;
                         return;
                     }
                 }
                 // przejscie skonczone - sprawdz czy cos zostalo (lag serwera / pelna skrzynia)
                 int left = countSocks(h, chestSlots);
-                if (left > 0 && depositPass < 2) {
+                if (left > 0 && depositPass < 3) {
                     depositPass++;
                     depositSlot = chestSlots;
                     timer = 8;
@@ -262,7 +290,7 @@ public class SkarpetyBot implements ClientModInitializer {
                     msg(p, "nie wszystko weszlo (" + left + " slotow) - skrzynia pelna?");
                     depositCooldown = DEPOSIT_COOLDOWN * 5;
                 } else {
-                    msg(p, "skarpety odlozone");
+                    msg(p, "rzeczy odlozone");
                     depositCooldown = DEPOSIT_COOLDOWN;
                 }
             }
@@ -293,6 +321,42 @@ public class SkarpetyBot implements ClientModInitializer {
             state = State.FARM;
             depositCooldown = DEPOSIT_COOLDOWN * 5;
         }
+    }
+
+    /** Sprawdza czy pod zapisanymi wspolrzednymi jest enderchest; jak nie - szuka najblizszego w poblizu. */
+    private boolean resolveChest(MinecraftClient mc) {
+        if (chestPos == null) return false;
+        if (!mc.world.getChunkManager().isChunkLoaded(chestPos.getX() >> 4, chestPos.getZ() >> 4)) return true; // jeszcze za daleko
+        if (mc.world.getBlockState(chestPos).isOf(Blocks.ENDER_CHEST)) return true;
+        BlockPos best = null;
+        double bd = Double.MAX_VALUE;
+        for (BlockPos q : BlockPos.iterate(chestPos.add(-6, -4, -6), chestPos.add(6, 4, 6))) {
+            if (mc.world.getBlockState(q).isOf(Blocks.ENDER_CHEST)) {
+                double d = q.getSquaredDistance(chestPos);
+                if (d < bd) { bd = d; best = q.toImmutable(); }
+            }
+        }
+        if (best == null) return false;
+        chestPos = best;
+        saveChest();
+        return true;
+    }
+
+    /** Prawdziwy raycast z oczu do kilku punktow wewnatrz enderchesta; zwraca trafienie tylko gdy trafiamy wlasnie w niego. */
+    private BlockHitResult findChestHit(MinecraftClient mc, ClientPlayerEntity p) {
+        Vec3d eye = p.getEyePos();
+        Vec3d c = Vec3d.ofCenter(chestPos);
+        double[] o = {0, -0.3, 0.3};
+        for (double dx : o) for (double dy : o) for (double dz : o) {
+            Vec3d pt = c.add(dx, dy, dz);
+            BlockHitResult r = mc.world.raycast(new RaycastContext(eye, pt,
+                    RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, p));
+            if (r.getType() == HitResult.Type.BLOCK && r.getBlockPos().equals(chestPos)
+                    && eye.distanceTo(r.getPos()) <= CHEST_REACH + 0.5) {
+                return r;
+            }
+        }
+        return null;
     }
 
     private boolean hasSock(ClientPlayerEntity p) {
